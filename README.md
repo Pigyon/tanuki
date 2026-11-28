@@ -295,6 +295,7 @@ Set in `compose.yaml`:
 | `TANUKI_UID` / `TANUKI_GID` | `1000`               | Owner for a `.claude/` directory Docker had to create; an existing one keeps its owner |
 | `TANUKI_DEBUG`       | _(none)_                    | Set to any non-empty value to enable debug logging       |
 | `TANUKI_ON_LEAK`     | `refuse`                    | `refuse` or `warn` when a real value survives the rewrite |
+| `TANUKI_PRESERVE_SYSTEM_CACHE` | _(none)_          | Pass `system` and `tools` to the API as their original bytes so the provider's prompt cache holds. They carry the operator's doctrine and tool schemas, not live targets, so this trades hiding those for not rate-limiting the session. Live targets live in messages and are still rewritten |
 
 ## Architecture
 

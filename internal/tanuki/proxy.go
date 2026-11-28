@@ -692,9 +692,35 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 	// a non-JSON body has no such structure and gets no per-request ignores.
 	var extraIgnored []string
 
+	var heldSystem, heldTools json.RawMessage
+
+	var hasSystem, hasTools bool
+
 	if isJSON {
-		texts = jsonStrings(doc)
 		extraIgnored = operatorIgnoredDomains(doc)
+
+		// Cache preservation (opt-in via TANUKI_PRESERVE_SYSTEM_CACHE). Claude
+		// Code marks system and tools with cache_control, and they hold the
+		// operator's own doctrine and tool schemas, not live targets. Rewriting
+		// them, or even round-tripping them through a map (which reorders keys),
+		// changes their bytes, so the provider's prompt cache misses every request
+		// and a large system prompt drives tokens/min past the rate limit (429).
+		// Keep their ORIGINAL bytes so the prefix is byte-identical and cacheable;
+		// live targets live in messages and are still rewritten and gated.
+		if preserveSystemCache() {
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(body, &raw); err == nil {
+				heldSystem, hasSystem = raw["system"]
+				heldTools, hasTools = raw["tools"]
+			}
+
+			if m, ok := doc.(map[string]any); ok {
+				delete(m, "system")
+				delete(m, "tools")
+			}
+		}
+
+		texts = jsonStrings(doc)
 	}
 
 	if err := mapBodyTargets(engDir, texts, extraIgnored); err != nil {
@@ -736,7 +762,27 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	if hasSystem || hasTools {
+		if m, ok := doc.(map[string]any); ok {
+			if hasSystem {
+				m["system"] = heldSystem
+			}
+
+			if hasTools {
+				m["tools"] = heldTools
+			}
+		}
+	}
+
 	return encodeJSON(doc)
+}
+
+// preserveSystemCache reports whether to pass the system and tools fields through
+// unrewritten so the provider can serve them from its prompt cache. Opt-in: it
+// trades hiding the doctrine and cwd for not rate-limiting, and the live target
+// (in messages) is still rewritten either way.
+func preserveSystemCache() bool {
+	return os.Getenv("TANUKI_PRESERVE_SYSTEM_CACHE") != ""
 }
 
 // mapBodyTargets maps anything in the body that has no fiction yet. Every byte

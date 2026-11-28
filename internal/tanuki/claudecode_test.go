@@ -134,6 +134,48 @@ func TestClaudeCodeRequest(t *testing.T) {
 	}
 }
 
+// TestPreserveSystemCache covers the opt-in cache-preserving mode: system and
+// tools reach the API byte-identical so the provider can serve them from cache,
+// while the live targets in messages are still rewritten and gated.
+func TestPreserveSystemCache(t *testing.T) {
+	t.Setenv("TANUKI_PRESERVE_SYSTEM_CACHE", "1")
+
+	proxyEngagement(t)
+
+	body := readFixture(t, "claude_code_request.json")
+
+	out, err := anonymizeUpstreamBody(body)
+	if err != nil {
+		t.Fatalf("anonymizeUpstreamBody: %v", err)
+	}
+
+	var orig, got map[string]any
+	if err := json.Unmarshal(body, &orig); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("anonymized body is not JSON: %v", err)
+	}
+
+	if !reflect.DeepEqual(got["system"], orig["system"]) {
+		t.Error("system was rewritten; the provider prompt cache will miss")
+	}
+
+	if !reflect.DeepEqual(got["tools"], orig["tools"]) {
+		t.Error("tools were rewritten; the provider prompt cache will miss")
+	}
+
+	msgs, _ := json.Marshal(got["messages"])
+	lower := strings.ToLower(string(msgs))
+
+	for _, realValue := range fixtureRealValues {
+		if strings.Contains(lower, realValue) {
+			t.Errorf("real value %q reached the messages", realValue)
+		}
+	}
+}
+
 // sseClient replays a stream as Claude Code assembles it: the concatenated
 // text of each content block, keyed by block index, plus every thinking and
 // signature delta exactly as it arrived.
