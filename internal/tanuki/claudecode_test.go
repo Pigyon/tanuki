@@ -1,6 +1,7 @@
 package tanuki
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -131,6 +132,51 @@ func TestClaudeCodeRequest(t *testing.T) {
 
 	if string(again) != string(out) {
 		t.Error("the same request anonymized differently the second time")
+	}
+}
+
+// TestPreserveSystemCache covers the opt-in cache-preserving mode: system and
+// tools reach the API byte-identical so the provider can serve them from cache,
+// while the live targets in messages are still rewritten and gated.
+func TestPreserveSystemCache(t *testing.T) {
+	t.Setenv("TANUKI_PRESERVE_SYSTEM_CACHE", "1")
+
+	proxyEngagement(t)
+
+	body := readFixture(t, "claude_code_request.json")
+
+	out, err := anonymizeUpstreamBody(body)
+	if err != nil {
+		t.Fatalf("anonymizeUpstreamBody: %v", err)
+	}
+
+	var orig, got map[string]json.RawMessage
+	if err := json.Unmarshal(body, &orig); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("anonymized body is not JSON: %v", err)
+	}
+
+	// Compared as bytes: a reordered key is equal as a map and still a miss.
+	for _, key := range []string{"system", "tools"} {
+		var want bytes.Buffer
+		if err := json.Compact(&want, orig[key]); err != nil {
+			t.Fatal(err)
+		}
+
+		if !bytes.Equal(got[key], want.Bytes()) {
+			t.Errorf("%s changed; the provider prompt cache will miss", key)
+		}
+	}
+
+	lower := strings.ToLower(string(got["messages"]))
+
+	for _, realValue := range fixtureRealValues {
+		if strings.Contains(lower, realValue) {
+			t.Errorf("real value %q reached the messages", realValue)
+		}
 	}
 }
 
