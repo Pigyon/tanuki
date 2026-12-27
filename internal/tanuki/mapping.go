@@ -86,6 +86,9 @@ type rewriter struct {
 	// fictionLabels holds the hostname labels this engagement's own output is
 	// built from, so the gate does not read them back as real targets.
 	fictionLabels map[string]bool
+	// realNames turns fiction org names and custom values back into real ones
+	// (r2f only), so the gate can tell what a hostname was before the rewrite.
+	realNames *acMachine
 	// memo remembers rewrites of long strings. A rewriter is rebuilt whenever
 	// the mappings change, so a remembered result is never stale.
 	memo memoCache[string]
@@ -324,6 +327,7 @@ func newRewriterEscaping(mappings []mappingEntry, direction string, escape func(
 		rw.terms = termRewriter
 		rw.residue = newResidueMachine(mappings)
 		rw.fictionLabels = fictionLabelsOf(mappings)
+		rw.realNames = newRealNameMachine(mappings)
 	} else {
 		rw.heads, rw.maxHead = fictionHeads(mappings)
 	}
@@ -572,6 +576,43 @@ func (rw *rewriter) isOwnFiction(value string) bool {
 	return len(labels) > 0 && rw.fictionLabels[labels[0]]
 }
 
+// newRealNameMachine reverses every org and custom rule, with no bounds: the
+// gate reads hostnames in lower case, which hides the edge a rule matched at
+// ("ReadTheDocs.io").
+func newRealNameMachine(mappings []mappingEntry) *acMachine {
+	var patterns, replacements []string
+
+	for _, m := range mappings {
+		if m.Type == mapOrg || m.Type == mapCustom {
+			patterns = append(patterns, m.Fiction)
+			replacements = append(replacements, m.Real)
+		}
+	}
+
+	if len(patterns) == 0 {
+		return nil
+	}
+
+	return newACMachine(patterns, replacements, nil)
+}
+
+// isRewrittenIgnored reports whether value is an ignored domain part of whose
+// name the rewrite replaced. With npmjs.com in scope, the still ignored
+// "registry.npmjs.org" leaves as "registry.DEVTARGET.org", which no ignore
+// entry matches, and the gate refused every body holding a lockfile.
+//
+// The original has to be ignored. Accepting any host with a fiction label past
+// the first would let one that detection missed out with its other labels.
+func (rw *rewriter) isRewrittenIgnored(sc scope, value string, extraIgnored []string) bool {
+	if rw.realNames == nil {
+		return false
+	}
+
+	original := rw.realNames.replaceAll(value)
+
+	return original != value && isIgnoredDomain(sc, original, extraIgnored...)
+}
+
 // survivors returns the mapped org names and custom-rule values still in text
 // that has been rewritten. Each is matched exactly as the rewrite matched it,
 // so anything found is a value the rewrite failed to replace.
@@ -650,6 +691,13 @@ func (rw *rewriter) rewriteWildcards(text string) string {
 // "acme.community", so an unrelated name is never touched.
 func (rw *rewriter) wildcardPrefix(host string) (fiction string, n int, ok bool) {
 	for end := len(host); end > 0; end = strings.LastIndexByte(host[:end], '.') {
+		// A host with its own mapping is the exact pass's. Trying shorter
+		// prefixes of "www.amazon.com.br" found "www.amazon.com" under
+		// "*.amazon.com", and the gate refused the "localhost:9001.br" it left.
+		if rw.explicit[host[:end]] {
+			return "", 0, false
+		}
+
 		if f, hit := rw.wildcardFiction(host[:end]); hit {
 			return f, end, true
 		}
@@ -1168,7 +1216,7 @@ func appendMappings(engDir string, entries []mappingEntry) error {
 		lines = append(lines, fmt.Sprintf("%s|%s|%s", m.Type, m.Real, m.Fiction))
 	}
 
-	if err := checkTableConflicts(loadMappings(engDir), entries); err != nil {
+	if err := checkTableConflicts(loadScope(engDir), loadMappings(engDir), entries); err != nil {
 		return err
 	}
 
@@ -1198,11 +1246,11 @@ func rewritePass(typ string) int {
 // The error names no value. It reaches the client, which folds it into the
 // next prompt, and a bare org name is not domain-shaped so nothing downstream
 // would catch it.
-func checkTableConflicts(existing, added []mappingEntry) error {
+func checkTableConflicts(sc scope, existing, added []mappingEntry) error {
 	all := slices.Concat(existing, added)
 
 	for _, m := range added {
-		if found := residualTargets(nil, m.Fiction); len(found) > 0 {
+		if found := residualTargets(sc, nil, m.Fiction); len(found) > 0 {
 			logger.Warn("refusing a fiction the leak check would flag",
 				"type", m.Type, "fiction", m.Fiction, "looks_like", found)
 
@@ -1934,10 +1982,12 @@ func precededByCodeKeyword(text string, start int) bool {
 // scope.isTarget makes that call. Letting it veto the host decision hid
 // "store.com" and "core.ac.uk" from detection and from the gate.
 func isDetectableHost(text, domain string, start, end int) bool {
-	if precededByCodeKeyword(text, start) {
-		return false
-	}
+	return !precededByCodeKeyword(text, start) && readsAsHost(text, domain, start, end)
+}
 
+// readsAsHost is isDetectableHost for a token already known not to be a module
+// path: by its own shape, or by the markers around it.
+func readsAsHost(text, domain string, start, end int) bool {
 	if hostContext(text, start, end) {
 		return hasCommonTLD(domain) || isRealDomain(domain)
 	}
@@ -2003,7 +2053,7 @@ func scanTargets(text string) scanned {
 
 // findNewTargets returns the domains, public IPs and AWS account IDs in texts
 // that have no mapping yet, reading mappings.conf once for all of them.
-func findNewTargets(engDir string, texts []string, extraIgnored ...string) scanned {
+func findNewTargets(engDir string, sc scope, texts []string, extraIgnored ...string) scanned {
 	existing := mappingKeys(engDir)
 	emitted := make(map[string]bool)
 	found := scanned{domains: []string{}, ips: []string{}, accounts: []string{}}
@@ -2011,8 +2061,8 @@ func findNewTargets(engDir string, texts []string, extraIgnored ...string) scann
 	for _, text := range texts {
 		s := targetsIn(text)
 
-		for _, domain := range s.domains {
-			if isIgnoredDomain(domain, extraIgnored...) {
+		for _, domain := range slices.Concat(s.domains, sc.hostsIn(text)) {
+			if isIgnoredDomain(sc, domain, extraIgnored...) {
 				continue
 			}
 

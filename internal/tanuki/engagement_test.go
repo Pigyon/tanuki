@@ -595,3 +595,39 @@ func TestAddRejectsThingsThatAreNotDomains(t *testing.T) {
 		}
 	}
 }
+
+// TestExportCarriesTheScope: an import without it treated every detected
+// domain as a target, so the copy behaved differently from the original.
+func TestExportCarriesTheScope(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+
+	if _, err := addToScope(engDir, testBaseDomain); err != nil {
+		t.Fatalf("addToScope: %v", err)
+	}
+
+	out, _ := captureStdout(t, func() int {
+		cmdExport(nil)
+		return 0
+	})
+
+	file := filepath.Join(t.TempDir(), "export.json")
+	if err := os.WriteFile(file, []byte(out), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TANUKI_DATA", t.TempDir())
+
+	captureStdout(t, func() int {
+		cmdImport([]string{file})
+		return 0
+	})
+
+	imported := engagementDir("guard")
+	if got := loadScope(imported); len(got) != 1 || got[0] != testBaseDomain {
+		t.Errorf("imported scope = %v, want [%s]", got, testBaseDomain)
+	}
+
+	if got, want := len(loadMappings(imported)), len(loadMappings(engDir)); got != want || want == 0 {
+		t.Errorf("imported %d mappings, want %d", got, want)
+	}
+}

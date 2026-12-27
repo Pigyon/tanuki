@@ -47,7 +47,7 @@ func cmdVerify(args []string) {
 	}
 
 	if len(args) > 0 || redirectedStdin() {
-		os.Exit(verifyInput(args, newRewriter(mappings, directionR2F)))
+		os.Exit(verifyInput(args, newRewriter(mappings, directionR2F), loadScope(engDir)))
 	}
 
 	os.Exit(verifyMappings(mappings))
@@ -57,7 +57,8 @@ func cmdVerify(args []string) {
 // "tanuki verify < report.md" gives. A pipe is deliberately not detected:
 // reading one that nobody writes to blocks forever, and "docker run -i" hands
 // the command exactly that. Pipe input is spelled "tanuki verify -", where the
-// wait is what the operator asked for.
+// wait is what the operator asked for. The ./tanuki wrapper can still tell a
+// file from a pipe, so it adds the "-" for "./tanuki verify < report.md".
 func redirectedStdin() bool {
 	info, err := os.Stdin.Stat()
 	if err != nil {
@@ -114,6 +115,7 @@ func verifyMappings(mappings []mappingEntry) int {
 	}
 
 	fmt.Println("Every mapped value was rewritten in every shape.")
+	fmt.Println("This checked the mapping table only; no document was read.")
 
 	return 0
 }
@@ -121,13 +123,15 @@ func verifyMappings(mappings []mappingEntry) int {
 // verifyInput reports the real-looking values in the given files (or stdin)
 // that no mapping covers. Rewriting first means a value with a mapping is
 // already gone, so whatever the scan still finds is genuinely unprotected.
-func verifyInput(paths []string, rw *rewriter) int {
+func verifyInput(paths []string, rw *rewriter, sc scope) int {
 	unmapped := 0
 
 	for _, source := range readSources(paths) {
 		rewritten := rw.rewrite(source.text)
 
-		found := slices.DeleteFunc(residualTargets(nil, rewritten), rw.isOwnFiction)
+		found := slices.DeleteFunc(residualTargets(sc, nil, rewritten), func(v string) bool {
+			return rw.isOwnFiction(v) || rw.isRewrittenIgnored(sc, v, nil)
+		})
 
 		residual := slices.Concat(found, rw.survivors(rewritten))
 		if len(residual) == 0 {

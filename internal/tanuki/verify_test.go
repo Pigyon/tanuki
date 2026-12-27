@@ -98,7 +98,7 @@ func TestVerifyInputFindsOnlyUnmappedValues(t *testing.T) {
 	rw := newRewriter(loadMappings(engDir), directionR2F)
 
 	out, code := captureStdout(t, func() int {
-		return verifyInput([]string{report}, rw)
+		return verifyInput([]string{report}, rw, nil)
 	})
 
 	if code == 0 {
@@ -129,7 +129,7 @@ func TestVerifyInputAcceptsACleanReport(t *testing.T) {
 	rw := newRewriter(loadMappings(engDir), directionR2F)
 
 	out, code := captureStdout(t, func() int {
-		return verifyInput([]string{report}, rw)
+		return verifyInput([]string{report}, rw, nil)
 	})
 
 	if code != 0 {

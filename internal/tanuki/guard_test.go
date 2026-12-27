@@ -87,7 +87,7 @@ func TestResidualIgnoresFiction(t *testing.T) {
 	fiction := "reach localhost:9000 and localhost:9002//path, mail admin@devtarget.local, " +
 		"host 127.0.0.3 and ::ffff:127.0.0.4, bucket file:///tmp/devtarget-prod, ticket DT-42"
 
-	if got := residualTargets(nil, fiction); len(got) > 0 {
+	if got := residualTargets(nil, nil, fiction); len(got) > 0 {
 		t.Errorf("residualTargets flagged tanuki's own fiction: %v", got)
 	}
 }
@@ -95,7 +95,7 @@ func TestResidualIgnoresFiction(t *testing.T) {
 func TestResidualFindsRealValues(t *testing.T) {
 	t.Parallel()
 
-	got := residualTargets(nil, "ping amazon.com at "+testPublicIP+", private 10.0.0.1 is fine")
+	got := residualTargets(nil, nil, "ping amazon.com at "+testPublicIP+", private 10.0.0.1 is fine")
 
 	want := map[string]bool{testBaseDomain: true, testPublicIP: true}
 	for _, v := range got {
@@ -117,7 +117,7 @@ func TestResidualFindsRealValues(t *testing.T) {
 func TestRefusesWhenAValueSurvives(t *testing.T) {
 	proxyEngagement(t, testBaseDomain)
 
-	err := checkResidual(newRewriter(nil, directionR2F), nil, nil, "a stray "+testBaseDomain+" survived")
+	err := checkResidual(newRewriter(nil, directionR2F), nil, nil, nil, "a stray "+testBaseDomain+" survived")
 	if err == nil {
 		t.Fatal("checkResidual accepted a body holding a real value")
 	}
@@ -155,7 +155,7 @@ func TestGateCatchesOrgNamesAndCustomRules(t *testing.T) {
 		t.Error("survivors matched the org inside an unrelated word")
 	}
 
-	if err := checkResidual(newRewriter(nil, directionR2F), []string{"amazon"}, nil); err == nil {
+	if err := checkResidual(newRewriter(nil, directionR2F), nil, []string{"amazon"}, nil); err == nil {
 		t.Error("checkResidual accepted a surviving org name")
 	}
 }
@@ -220,7 +220,7 @@ func TestOnLeakWarnForwardsAnyway(t *testing.T) {
 	proxyEngagement(t)
 	t.Setenv("TANUKI_ON_LEAK", onLeakWarn)
 
-	if err := checkResidual(newRewriter(nil, directionR2F), nil, nil, "a stray "+testBaseDomain+" survived"); err != nil {
+	if err := checkResidual(newRewriter(nil, directionR2F), nil, nil, nil, "a stray "+testBaseDomain+" survived"); err != nil {
 		t.Errorf("warn policy still refused: %v", err)
 	}
 }
@@ -431,7 +431,7 @@ func TestIgnoreCoversSubdomains(t *testing.T) {
 		"a.b.cdn.partner-site.org", "other.net", "api.other.net",
 	}
 	for _, d := range ignored {
-		if !isIgnoredDomain(d) {
+		if !isIgnoredDomain(nil, d) {
 			t.Errorf("%s was not ignored", d)
 		}
 	}
@@ -440,7 +440,7 @@ func TestIgnoreCoversSubdomains(t *testing.T) {
 		"partner-site.org", "www.partner-site.org",
 		"notcdn.partner-site.org", "cdn.partner-site.org.evil.com",
 	} {
-		if isIgnoredDomain(d) {
+		if isIgnoredDomain(nil, d) {
 			t.Errorf("%s was ignored", d)
 		}
 	}

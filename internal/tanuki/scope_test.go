@@ -1,6 +1,7 @@
 package tanuki
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -274,5 +275,183 @@ func TestScopeStillMapsAnUncommonTLDInFull(t *testing.T) {
 
 	if !slices.ContainsFunc(loadMappings(engDir), func(m mappingEntry) bool { return m.Type == mapOrg }) {
 		t.Error("an in-scope target on an uncommon TLD got no org mapping")
+	}
+}
+
+// TestScopeOverridesTheBuiltInIgnoreList: "scope add gitlab.com" was accepted,
+// and sso.gitlab.com still went upstream with neither detection nor the gate
+// saying a word.
+func TestScopeOverridesTheBuiltInIgnoreList(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+
+	if _, err := addToScope(engDir, "gitlab.com"); err != nil {
+		t.Fatalf("addToScope: %v", err)
+	}
+
+	out, err := anonymizeUpstreamBody([]byte(`{"content":"scan sso.gitlab.com, code is on github.com"}`))
+	if err != nil {
+		t.Fatalf("anonymizeUpstreamBody: %v", err)
+	}
+
+	if strings.Contains(string(out), "gitlab") {
+		t.Errorf("an in-scope domain went upstream: %s", out)
+	}
+
+	if !strings.Contains(string(out), "github.com") {
+		t.Errorf("a domain outside the scope lost its default ignore: %s", out)
+	}
+}
+
+func TestIgnorePrecedence(t *testing.T) {
+	t.Setenv("TANUKI_IGNORE", "cdn.gitlab.com")
+
+	sc := scope{"gitlab.com", "operator.org"}
+
+	for domain, want := range map[string]bool{
+		"sso.gitlab.com":     false, // scope beats the built-in list
+		"cdn.gitlab.com":     true,  // the operator's own exclusion beats the scope
+		"img.cdn.gitlab.com": true,
+		"mail.operator.org":  false, // scope beats a per-request ignore
+		"github.com":         true,
+	} {
+		if got := isIgnoredDomain(sc, domain, "operator.org"); got != want {
+			t.Errorf("isIgnoredDomain(%s) = %v, want %v", domain, got, want)
+		}
+	}
+}
+
+// TestGateReportsAnInScopeIgnoredDomain covers the gate on its own: it has to
+// see such a domain even if detection failed to map it.
+func TestGateReportsAnInScopeIgnoredDomain(t *testing.T) {
+	if got := residualTargets(scope{"gitlab.com"}, nil, "see sso.gitlab.com"); len(got) != 1 {
+		t.Errorf("residualTargets = %v, want sso.gitlab.com", got)
+	}
+}
+
+// TestIgnoredSiblingOfATargetIsNotALeak: the org rule for npmjs.com rewrites
+// the name inside registry.npmjs.org, and the gate took the result for a leak.
+func TestIgnoredSiblingOfATargetIsNotALeak(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+
+	if _, err := addToScope(engDir, "npmjs.com"); err != nil {
+		t.Fatalf("addToScope: %v", err)
+	}
+
+	for _, body := range []string{
+		`{"content":"scan www.npmjs.com"}`,
+		`{"content":"GET https://registry.npmjs.org/left-pad"}`,
+		`{"content":"from NpmJs.org and Npmjs.org"}`,
+	} {
+		out, err := anonymizeUpstreamBody([]byte(body))
+		if err != nil {
+			t.Fatalf("%s was refused: %v", body, err)
+		}
+
+		if strings.Contains(string(out), "npmjs") {
+			t.Errorf("the target's name went upstream: %s", out)
+		}
+	}
+}
+
+// TestGateStillCatchesAnUnknownHostUnderAFictionOrg keeps the exemption above
+// narrow: a host that is not ignored is a leak, whatever its org label says.
+func TestGateStillCatchesAnUnknownHostUnderAFictionOrg(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+	rw := newRewriter(loadMappings(engDir), directionR2F)
+
+	if err := checkResidual(rw, nil, nil, nil, "see hidden.devtarget.io"); err == nil {
+		t.Error("the gate passed a host that is neither ignored nor tanuki's own")
+	}
+}
+
+// TestScopedHostsAreFoundWhereverTheyAppear runs one target through the places
+// detection does not trust, on the rewrite and the gate together: a miss leaks,
+// and a disagreement refuses the conversation for good.
+func TestScopedHostsAreFoundWhereverTheyAppear(t *testing.T) {
+	for _, base := range []string{"acme.com", "acme.in", "gitlab.com", "docs.rs", "store.com"} {
+		for _, format := range []string{
+			"in scope: %s", "a reply from %s", "import %s", "Received: from %s by mx",
+			"%s.html", "%s.md", "%s.zip", "%s.sh", "saved %s-access.log", "%s_backup.zip",
+			"it was %s.We moved on", "it was %s.It works", "next%%2F%s", "https://%s-prod/",
+			"x_%s", "ops@%s", "https://%s/login", "%s:8443",
+		} {
+			for _, prefix := range []string{"", "vpn.", "VPN.eu."} {
+				engDir := proxyEngagement(t, testBaseDomain)
+
+				if _, err := addToScope(engDir, base); err != nil {
+					t.Fatalf("addToScope(%s): %v", base, err)
+				}
+
+				text := fmt.Sprintf(format, prefix+base)
+
+				body, _ := encodeJSON(map[string]any{"prompt": text})
+
+				out, err := anonymizeUpstreamBody(body)
+				if err != nil {
+					t.Errorf("%q was refused: %v", text, err)
+					continue
+				}
+
+				got := strings.ToLower(string(out))
+				if strings.Contains(got, base) || strings.Contains(got, "vpn") {
+					t.Errorf("%q went upstream as %s", text, out)
+				}
+
+				rw := newRewriter(loadMappings(engDir), directionF2R)
+				if back := reverseBody(string(out), rw); !strings.Contains(strings.ToLower(back), strings.ToLower(prefix)+base) {
+					t.Errorf("%q came back as %s", text, back)
+				}
+			}
+		}
+	}
+}
+
+func TestScopeHostsInLeavesOtherNamesAlone(t *testing.T) {
+	sc := scope{"acme.in"}
+
+	for _, text := range []string{"https://acme.in.evil.com/", "notacme.in", "my-acme.in", "acme.info"} {
+		if got := sc.hostsIn(text); len(got) != 0 {
+			t.Errorf("hostsIn(%q) = %v, want none", text, got)
+		}
+	}
+}
+
+// TestSharedPlatformScopeMakesNoOrgOfAnOrdinaryWord: "myshopify.com" is a
+// public suffix, so the name in front of it is a customer's.
+func TestSharedPlatformScopeMakesNoOrgOfAnOrdinaryWord(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+
+	if _, err := addToScope(engDir, "myshopify.com"); err != nil {
+		t.Fatalf("addToScope: %v", err)
+	}
+
+	out, err := anonymizeUpstreamBody([]byte(`{"content":"the admin page is on admin.myshopify.com, not myshopify.com"}`))
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+
+	if got := string(out); strings.Contains(got, "myshopify") || !strings.Contains(got, "the admin page") {
+		t.Errorf("went upstream as %s", got)
+	}
+}
+
+// TestAddressInScopeDoesNotBlockTheConversation: program scopes list addresses,
+// and TANUKI_SCOPE accepts one.
+func TestAddressInScopeDoesNotBlockTheConversation(t *testing.T) {
+	engDir := proxyEngagement(t, testBaseDomain)
+
+	for _, p := range []string{testPublicIP, "10.20.30.40", "10.20"} {
+		if _, err := addToScope(engDir, p); err != nil {
+			t.Fatalf("addToScope(%s): %v", p, err)
+		}
+	}
+
+	out, err := anonymizeUpstreamBody([]byte(`{"content":"nmap 10.20.30.40 ` + testPublicIP + `"}`))
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+
+	if strings.Contains(string(out), testPublicIP) {
+		t.Errorf("a public address went upstream: %s", out)
 	}
 }

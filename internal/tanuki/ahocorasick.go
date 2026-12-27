@@ -216,36 +216,64 @@ func isLabelByte(b byte) bool {
 // domainContinues reports whether the hostname matched up to i runs on into a
 // longer name, making the match a prefix of a different host.
 //
-// A dot decides nothing on its own: "acme.com.br" and "acme.community" are
-// other hosts, while "acme.com.txt" is a file named after one. The whole token
-// is what carries on -- and only when it is itself a domain.
+// A separator decides nothing on its own: "acme.com.br" and "acme.com-cdn.net"
+// are other hosts, while "acme.com.txt", "acme.com.zip" and
+// "acme.com-access.log" are files named after one. The whole token is what
+// carries on, and only when detection would read it as a host in its own right.
+// Where the two disagreed ("sso.acme.com.md"), detection mapped the shorter
+// name, the rewrite declined it, and the gate refused the body for good.
 func domainContinues(text string, start, i int) bool {
-	if i >= len(text) {
+	if i >= len(text) || !isLabelByte(text[i]) && text[i] != '.' {
 		return false
 	}
 
-	b := text[i]
+	if isAlnumByte(text[i]) {
+		return true
+	}
 
-	switch {
-	case b == '-':
-		// A separator continues the name only when a label follows it, so
-		// "acme.com-" at the end of a word is still the whole host.
-		return i+1 < len(text) && isLabelByte(text[i+1])
-	case b != '.':
-		return isLabelByte(b)
-	case i+1 >= len(text) || !isLabelByte(text[i+1]):
-		// "acme.com." at the end of a sentence is still the whole host.
+	// "acme.com." at the end of a sentence and "acme.com-" at the end of a
+	// word are still the whole host.
+	if i+1 >= len(text) || !isLabelByte(text[i+1]) {
 		return false
 	}
 
-	return isRealDomain(hostToken(text, start, i))
+	// An email mapping matches from its "@", which is a marker, not the host.
+	if text[start] == '@' {
+		start++
+	}
+
+	token := hostToken(text, start, i)
+	if len(token) > maxHostLen {
+		return false
+	}
+
+	end := start + len(token)
+
+	return isRealDomain(token) && readsAsHost(text, token, skipPercentEscape(text, tokenStart(text, start), end), end)
 }
 
-// hostToken returns the whole hostname-shaped run starting at start.
+// tokenStart returns where the hostname-shaped run holding i starts. The
+// markers around a host sit outside its first label, and a match can start at
+// a later one.
+func tokenStart(text string, i int) int {
+	from := i
+	for from > 0 && i-from <= maxHostLen && (isLabelByte(text[from-1]) || text[from-1] == '.') {
+		from--
+	}
+
+	return from
+}
+
+// maxHostLen is the longest a hostname can be. Reading on past it cost seconds
+// on a long unbroken run that repeats a target's name.
+const maxHostLen = 253
+
+// hostToken returns the whole hostname-shaped run starting at start, or enough
+// of it to show that it is too long to be a hostname.
 func hostToken(text string, start, i int) string {
 	end := i
 
-	for end < len(text) && (isLabelByte(text[end]) || text[end] == '.') {
+	for end < len(text) && end-start <= maxHostLen+1 && (isLabelByte(text[end]) || text[end] == '.') {
 		end++
 	}
 

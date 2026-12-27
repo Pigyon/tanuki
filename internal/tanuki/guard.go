@@ -153,16 +153,35 @@ func (o *operatorEmails) add(text string) {
 	}
 }
 
-// isIgnoredDomain reports whether domain, the base domain it belongs to, or
-// any parent of it is built in, listed in TANUKI_IGNORE (comma-separated), or
-// in extra (ignores derived from this one request, such as the operator's own
-// email domain). Ignored domains are neither auto-mapped nor reported by the
-// residual check; "tanuki add" still maps one explicitly.
-func isIgnoredDomain(domain string, extra ...string) bool {
+// isIgnoredDomain reports whether domain is neither auto-mapped nor reported by
+// the residual check. "tanuki add" still maps an ignored domain explicitly.
+//
+// TANUKI_IGNORE wins over the scope: both are the operator's word, and the
+// ignore entry is the narrower one. It only stops a host being detected; once
+// another host of the domain is mapped, the wildcard still covers this one.
+// The scope wins over the built-in list and over extra (ignores derived from
+// this one request, such as the operator's own email domain), which are only
+// guesses about what is not a target. Without that, "scope add gitlab.com" was accepted and
+// sso.gitlab.com still went upstream, past detection and the gate alike.
+func isIgnoredDomain(sc scope, domain string, extra ...string) bool {
+	if matchesIgnore(domain, strings.Split(os.Getenv("TANUKI_IGNORE"), ",")) {
+		return true
+	}
+
+	if sc.covers(domain) {
+		return false
+	}
+
+	return matchesIgnore(domain, builtinIgnored) || matchesIgnore(domain, extra)
+}
+
+// matchesIgnore reports whether domain, the base domain it belongs to, or any
+// parent of it is in ignored.
+func matchesIgnore(domain string, ignored []string) bool {
 	domain = strings.ToLower(domain)
 	base := extractBaseDomain(domain)
 
-	for _, ig := range slices.Concat(builtinIgnored, strings.Split(os.Getenv("TANUKI_IGNORE"), ","), extra) {
+	for _, ig := range ignored {
 		ig = strings.ToLower(strings.TrimSpace(ig))
 		if ig == "" {
 			continue
@@ -180,8 +199,8 @@ func isIgnoredDomain(domain string, extra ...string) bool {
 // texts a fiction and reports how many it mapped. Every candidate list is
 // collected before anything is written, so no pass sees another's mappings.
 func mapTargets(engDir string, extraIgnored []string, texts ...string) (int, error) {
-	found := findNewTargets(engDir, texts, extraIgnored...)
 	sc := loadScope(engDir)
+	found := findNewTargets(engDir, sc, texts, extraIgnored...)
 
 	mapped := 0
 
@@ -248,15 +267,15 @@ func mapOneDomain(engDir string, sc scope, domain string) error {
 // Fiction values are not recognised as targets -- "localhost:9000" has no dot,
 // "devtarget.local" has no common TLD and the loopback IPs are filtered as
 // private -- so tanuki's own output never trips it.
-func residualTargets(extraIgnored []string, texts ...string) []string {
+func residualTargets(sc scope, extraIgnored []string, texts ...string) []string {
 	seen := make(map[string]bool)
 	found := []string{}
 
 	for _, text := range texts {
 		s := targetsIn(text)
 
-		for _, v := range slices.Concat(s.domains, s.ips, s.accounts) {
-			if seen[v] || isIgnoredDomain(v, extraIgnored...) {
+		for _, v := range slices.Concat(s.domains, sc.hostsIn(text), s.ips, s.accounts) {
+			if seen[v] || isIgnoredDomain(sc, v, extraIgnored...) {
 				continue
 			}
 
