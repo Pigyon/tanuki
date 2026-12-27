@@ -179,7 +179,16 @@ func TestDomainContinues(t *testing.T) {
 		{"path", "acme.com/x", 0, 8, false},
 		{"port", "acme.com:443", 0, 8, false},
 		{"comma", "acme.com, x", 0, 8, false},
-		{"hyphen then label", "acme.com-b", 0, 8, true},
+		{"hyphen then label", "acme.com-b", 0, 8, false},
+		{"hyphen in a longer host", "acme.com-cdn.net", 0, 8, true},
+		{"log named after a host", "acme.com-access.log", 0, 8, false},
+		{"underscore", "acme.com_backup.zip", 0, 8, false},
+		// ".md", ".zip" and ".it" are real TLDs, but a bare token on one is not
+		// read as a host.
+		{"extension that is a TLD", "acme.com.md", 0, 8, false},
+		{"missing space after a full stop", "acme.com.It works", 0, 8, false},
+		{"the same name as a URL", "https://acme.com.md/", 8, 16, true},
+		{"a later label of that URL", "https://sso.acme.com.md", 12, 20, true},
 		{"hyphen then space", "acme.com- ", 0, 8, false},
 		// A file extension is not another host, so the name before it is the
 		// whole host and has to be rewritten.

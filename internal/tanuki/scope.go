@@ -7,6 +7,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 const scopeFile = "scope.conf"
@@ -78,7 +82,123 @@ func (s scope) isTarget(domain string) bool {
 		return hasCommonTLD(domain) && worthAnOrgRule(extractOrgName(domain))
 	}
 
-	return s.covers(domain)
+	if !s.covers(domain) {
+		return false
+	}
+
+	// A scope of "myshopify.com" is wider than one registrant, so the name in
+	// front of it is the customer's. "admin.myshopify.com" must not make an org
+	// of "admin" and rewrite that word everywhere.
+	suffix, _ := publicsuffix.PublicSuffix(domain)
+
+	return worthAnOrgRule(extractOrgName(domain)) || !s.covers(suffix)
+}
+
+// scopeScanner finds the hostnames a scope covers. What it finds in long
+// strings is remembered, since every turn resends the conversation.
+type scopeScanner struct {
+	key     string
+	machine *acMachine
+	memo    memoCache[[]string]
+}
+
+var currentScopeScanner atomic.Pointer[scopeScanner]
+
+// hostsIn returns every hostname in text that s covers. The operator has said
+// these are targets, so none of detection's tests for whether a token is a host
+// at all apply: a bare "sso.acme.in", one after "from", and the one in
+// "sso.acme.com-access.log" all count.
+//
+// A pattern matches with the bound the rewrite uses for a mapped host, so what
+// this finds the rewrite replaces, and what the rewrite replaces the gate does
+// not find.
+func (s scope) hostsIn(text string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+
+	key := strings.Join(s, "\n")
+
+	scanner := currentScopeScanner.Load()
+	if scanner == nil || scanner.key != key {
+		bounds := make([]boundKind, len(s))
+		for i := range bounds {
+			bounds[i] = boundHost
+		}
+
+		scanner = &scopeScanner{key: key, machine: newACMachine(s, s, bounds)}
+		currentScopeScanner.Store(scanner)
+	}
+
+	return scanner.memo.get(text, scanner.scan)
+}
+
+func (sc *scopeScanner) scan(text string) []string {
+	var hosts []string
+
+	seen := map[string]bool{}
+
+	for _, m := range sc.machine.find(text) {
+		start, ok := hostStart(text, m.start)
+		if !ok {
+			continue
+		}
+
+		host := strings.ToLower(text[start:m.end])
+		if seen[host] {
+			continue
+		}
+
+		seen[host] = true
+
+		// An address in the scope is not a hostname. Reported as one it could
+		// never be mapped, and the gate refused every body that named it.
+		if _, err := registrableName(host); err == nil {
+			hosts = append(hosts, host)
+		}
+	}
+
+	return hosts
+}
+
+// hostStart returns where the hostname whose tail begins at i starts, or false
+// when i is inside a label, as in "notacme.com".
+func hostStart(text string, i int) (int, bool) {
+	if labelStart(text, i) != i {
+		return 0, false
+	}
+
+	for end := i; i > 1 && end-i <= maxHostLen && text[i-1] == '.'; {
+		prev := labelStart(text, i-1)
+		if prev == i-1 {
+			break
+		}
+
+		i = prev
+	}
+
+	return i, true
+}
+
+// labelStart returns where the hostname label ending at end starts. The hex
+// digits of a percent-escape are not part of it, nor is a leading hyphen.
+func labelStart(text string, end int) int {
+	i := end
+
+	for i > 0 && !escapeEndsAt(text, i) {
+		r, size := utf8.DecodeLastRuneInString(text[:i])
+		if r != '-' && !isAlnum(r) {
+			break
+		}
+
+		i -= size
+	}
+
+	for i < end && text[i] == '-' {
+		i++
+	}
+
+	return i
 }
 
 // addToScope appends a pattern unless it is already covered, and reports
@@ -210,6 +330,10 @@ func cmdScope(args []string) {
 	case "list":
 		showScope(engDir)
 	case "add":
+		if len(args) > 1 && canonicalIP(args[1]) != "" {
+			fatal("the scope takes domains; map an address with: tanuki add-ip " + args[1])
+		}
+
 		scopeChange(engDir, args[1:], addToScope, "Added to scope", "Already in scope")
 	case "rm":
 		scopeChange(engDir, args[1:], removeFromScope, "Removed from scope", "Not in scope")

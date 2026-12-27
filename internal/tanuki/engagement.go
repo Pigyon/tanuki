@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -234,7 +235,7 @@ func cmdAddIP(args []string) {
 		case ip == "":
 			fatal("not an IP address: " + arg)
 		case isPrivateIP(ip):
-			fatal(arg + " is a private or loopback address; it is never sent upstream, so it is not mapped")
+			fatal(arg + " is a private or loopback address, which tanuki does not hide: it is sent as it is. To hide it, use: tanuki add-rule")
 		}
 
 		if err := addIPMapping(engagementDir(eng), arg); err != nil {
@@ -617,6 +618,7 @@ func isTanukiHookEntry(entry any) bool {
 type exportedEngagement struct {
 	Name       string        `json:"name"`
 	FictionOrg string        `json:"fiction_org"`
+	Scope      []string      `json:"scope,omitempty"`
 	Mappings   []exportedMap `json:"mappings"`
 }
 
@@ -657,6 +659,7 @@ func cmdExport(args []string) {
 	exported := exportedEngagement{
 		Name:       name,
 		FictionOrg: fictionOrg,
+		Scope:      loadScope(engDir),
 		Mappings:   make([]exportedMap, 0, len(mappings)),
 	}
 
@@ -672,9 +675,14 @@ func cmdExport(args []string) {
 	fmt.Println(string(data))
 }
 
-// readExport loads and validates an exported engagement file.
+// readExport loads and validates an exported engagement file, or stdin for "-".
 func readExport(path string) exportedEngagement {
-	data, err := os.ReadFile(path)
+	read := func() ([]byte, error) { return os.ReadFile(path) }
+	if path == "-" {
+		read = func() ([]byte, error) { return io.ReadAll(os.Stdin) }
+	}
+
+	data, err := read()
 	if err != nil {
 		fatal(fmt.Sprintf("reading %s: %v", path, err))
 	}
@@ -692,6 +700,15 @@ func readExport(path string) exportedEngagement {
 		if err := validateMapping(mappingEntry(m)); err != nil {
 			fatal(fmt.Sprintf("export file %s: %v", path, err))
 		}
+	}
+
+	for i, p := range imported.Scope {
+		p = normalizeScopePattern(p)
+		if !scopePatternRegex.MatchString(p) {
+			fatal(fmt.Sprintf("export file %s: invalid scope pattern %q", path, imported.Scope[i]))
+		}
+
+		imported.Scope[i] = p
 	}
 
 	// The name comes from an untrusted file and becomes a path component.
@@ -718,7 +735,7 @@ func mappingsFileContent(mappings []exportedMap) string {
 
 func cmdImport(args []string) {
 	if len(args) == 0 {
-		fatal("Usage: tanuki import <file.json>")
+		fatal("Usage: tanuki import <file.json|->")
 	}
 
 	imported := readExport(args[0])
@@ -744,6 +761,13 @@ func cmdImport(args []string) {
 		fatal(err.Error())
 	}
 
+	// An export from before 0.4.0 carries no scope.
+	if len(imported.Scope) > 0 {
+		if err := writeScope(engDir, imported.Scope); err != nil {
+			fatal(err.Error())
+		}
+	}
+
 	// Advance the counters past the imported mappings, or the next allocation
 	// collides with an imported fiction value.
 	if err := resetCountersFromMappings(engDir); err != nil {
@@ -754,7 +778,8 @@ func cmdImport(args []string) {
 		fatal(err.Error())
 	}
 
-	fmt.Printf("[tanuki] Imported engagement %q (%d mappings)\n", imported.Name, len(imported.Mappings))
+	fmt.Printf("[tanuki] Imported engagement %q (%d mappings, %d scope entries)\n",
+		imported.Name, len(imported.Mappings), len(imported.Scope))
 }
 
 const (

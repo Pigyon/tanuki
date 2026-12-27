@@ -288,7 +288,12 @@ func checkRequestEnvelope(r *http.Request) error {
 		return fmt.Errorf("request body is %s-encoded, which cannot be anonymized", enc)
 	}
 
-	if found := residualTargets(nil, r.URL.RawQuery); len(found) > 0 {
+	var sc scope
+	if eng := currentEngagement(); eng != "" {
+		sc = loadScope(engagementDir(eng))
+	}
+
+	if found := residualTargets(sc, nil, r.URL.RawQuery); len(found) > 0 {
 		logger.Warn("real values in the request query", "count", len(found), "values", found)
 
 		return fmt.Errorf("%d real value(s) in the request query; see the tanuki log", len(found))
@@ -299,7 +304,7 @@ func checkRequestEnvelope(r *http.Request) error {
 			continue
 		}
 
-		if found := residualTargets(nil, values...); len(found) > 0 {
+		if found := residualTargets(sc, nil, values...); len(found) > 0 {
 			logger.Warn("real values in a request header",
 				"header", name, "count", len(found), "values", found)
 
@@ -710,10 +715,12 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 		return nil, errors.New("no target mappings configured (run: tanuki add <domain>)")
 	}
 
+	sc := loadScope(engDir)
+
 	if !isJSON {
 		out := rw.rewrite(string(body))
 
-		if err := checkResidual(rw, rw.survivors(out), extraIgnored, out); err != nil {
+		if err := checkResidual(rw, sc, rw.survivors(out), extraIgnored, out); err != nil {
 			return nil, err
 		}
 
@@ -732,7 +739,7 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 		return out
 	})
 
-	if err := checkResidual(rw, survived, extraIgnored, jsonStrings(doc)...); err != nil {
+	if err := checkResidual(rw, sc, survived, extraIgnored, jsonStrings(doc)...); err != nil {
 		return nil, err
 	}
 
@@ -769,10 +776,12 @@ func mapBodyTargets(engDir string, texts, extraIgnored []string) error {
 // The error names counts, never values. It is returned to the local client,
 // which may fold the text into its next prompt, so the values go to the log
 // the operator can read with "docker logs tanuki" instead.
-func checkResidual(rw *rewriter, survived, extraIgnored []string, texts ...string) error {
+func checkResidual(rw *rewriter, sc scope, survived, extraIgnored []string, texts ...string) error {
 	slices.Sort(survived)
 
-	found := slices.DeleteFunc(residualTargets(extraIgnored, texts...), rw.isOwnFiction)
+	found := slices.DeleteFunc(residualTargets(sc, extraIgnored, texts...), func(v string) bool {
+		return rw.isOwnFiction(v) || rw.isRewrittenIgnored(sc, v, extraIgnored)
+	})
 
 	residual := slices.Concat(found, slices.Compact(survived))
 	if len(residual) == 0 {

@@ -86,7 +86,7 @@ Commands:
                                     or "< file", list unmapped targets in them
   terms                             Show terminology mappings
   export [name]                     Export engagement as JSON
-  import <file.json>                Import engagement from JSON
+  import <file.json|->              Import engagement from JSON
   reset [--data]                    Remove hooks (--data also wipes engagements)
   version                           Show version and build info
   help                              Show this help

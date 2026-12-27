@@ -249,8 +249,8 @@ All commands run via `./tanuki <command>` (or `docker compose exec tanuki /tanuk
 | `test <text>`                       | Test rewriting on sample text                      |
 | `verify [file...\|-]`               | Check the mappings hold; scan files for unmapped targets |
 | `terms`                             | Show terminology mappings                          |
-| `export [name]`                     | Export an engagement as JSON                       |
-| `import <file.json>`                | Import an engagement from JSON                     |
+| `export [name]`                     | Export an engagement, scope included, as JSON      |
+| `import <file.json\|->`             | Import an engagement from JSON                     |
 | `reset [--data]`                    | Remove hooks (`--data` also wipes engagements)     |
 | `version`                           | Show version and build info                        |
 | `proxy`                             | Run the proxy server (container entrypoint)        |
@@ -291,10 +291,20 @@ Set in `compose.yaml`:
 | `TANUKI_IPS`         | _(none)_                    | Comma-separated IPs to pre-seed                          |
 | `TANUKI_SCOPE`       | _(none)_                    | Comma-separated in-scope domains (subdomains included). Empty means every detected domain is a target |
 | `TANUKI_RULES`       | _(none)_                    | Custom rules: `real\|fiction` pairs, semicolon-separated |
-| `TANUKI_IGNORE`      | _(none)_                    | Comma-separated domains never treated as targets (subdomains included). Always ignored: `anthropic.com`, `claude.com`, `claude.ai`, `json-schema.org`, the developer-platform domains Claude Code surfaces (`github.com`, `githubusercontent.com`, `google.com`, `googleapis.com`), and the operator's own email domain, read from Claude Code's account context in the system prompt and in your own messages (never from tool output or from the model's replies, so a page cannot forge one to exempt its own domain). If one of these is your real target, `./tanuki add <domain>` maps it explicitly |
+| `TANUKI_IGNORE`      | _(none)_                    | Comma-separated domains never treated as targets (subdomains included). Also ignored by default: the [built-in list](#domains-ignored-by-default) and the operator's own email domain, read from Claude Code's account context in the system prompt and in your own messages (never from tool output or from the model's replies, so a page cannot forge one to exempt its own domain). If one of the defaults is your real target, `./tanuki scope add <domain>` makes it one; an entry in `TANUKI_IGNORE` is not detected even inside the scope, though once another host of that domain is mapped the wildcard covers it too |
 | `TANUKI_UID` / `TANUKI_GID` | `1000`               | Owner for a `.claude/` directory Docker had to create; an existing one keeps its owner |
 | `TANUKI_DEBUG`       | _(none)_                    | Set to any non-empty value to enable debug logging       |
 | `TANUKI_ON_LEAK`     | `refuse`                    | `refuse` or `warn` when a real value survives the rewrite |
+
+### Domains ignored by default
+
+These appear in ordinary development traffic, so auto-detection skips them and the leak check does not report them. **If your target is one of them, put it in the [scope](#scope) first**, or it is sent upstream as it is. Once a host of a scoped domain has been seen, its name is rewritten as a word too: with `github.com` in scope that is every `github`, and with `go.dev` every `go`.
+
+- **Claude and tool schemas:** `anthropic.com`, `claude.ai`, `claude.com`, `json-schema.org`
+- **Code hosting and Google:** `github.com`, `githubusercontent.com`, `gitlab.com`, `bitbucket.org`, `google.com`, `googleapis.com`
+- **Packages and languages:** `golang.org`, `go.dev`, `gopkg.in`, `pkg.go.dev`, `npmjs.com`, `npmjs.org`, `nodejs.org`, `pypi.org`, `python.org`, `crates.io`, `docs.rs`, `rust-lang.org`, `rubygems.org`, `nuget.org`, `packagist.org`, `apache.org`, `maven.apache.org`
+- **Containers and Kubernetes:** `docker.io`, `ghcr.io`, `quay.io`, `gcr.io`, `registry.k8s.io`, `k8s.io`, `helm.sh`
+- **Documentation and other:** `stackoverflow.com`, `mozilla.org`, `w3.org`, `readthedocs.io`, `schemas.android.com`, `oracle.com`, `letsencrypt.org`, `example.com`, `example.org`, `example.net`
 
 ## Architecture
 
@@ -313,10 +323,11 @@ Set in `compose.yaml`:
 - **Terminology is one-directional.** Pentest terms are rewritten real→fiction only. The model's responses use fiction terms, which pass through as-is.
 - **Wildcard subdomains are not reversible.** Every subdomain without its own mapping collapses onto a single wildcard value, so it cannot be mapped back. Auto-detection creates dedicated mappings for subdomains it sees, and those round-trip normally; the wildcard is the safety net for anything that slips past detection, and it favours hiding the hostname over keeping it usable.
 - **Detection is the weak link, not the rewrite.** Every outbound body is re-scanned after rewriting and refused if a real value survives, so a rewriter bug that drops a *recognised* value is caught. The re-scan sees what detection sees, so it cannot catch a value neither of them recognises, and it skips what is never rewritten: base64 image and document data, and signed thinking blocks. The limitations below are therefore the ones that matter.
-- **A bare token needs a TLD from the curated list.** Auto-detection reads a hostname on any real (ICANN) TLD where the surroundings say it is one: after `://`, after an `@` that follows a local part, or with a path right after it, or the percent-encoded form of any of these (`%3A%2F%2F`, `%40`, `%2F`) (`https://portal.acme.in/login`, `ops@acme.pl`, `acme.in:8443/admin`, `api.acme.in/health`). A token standing on its own is held to a curated list of ~70 common TLDs, and its registrable name must not be a word code is written with (`self`, `system`, `user`, `config`, `options`, `socket`, …) — `.net`, `.io`, `.global` and `.online` are all real TLDs, so `using System.Net;`, `self.network` and `socket.io` are hostnames by shape alone. So a **bare** mention of a target on an unusual TLD, or one whose name is such a word, is missed: `./tanuki add <domain>` or a [Scope](#scope) entry maps it, and `./tanuki verify` finds one in a draft report before it is sent.
+- **A bare token needs a TLD from the curated list.** Auto-detection reads a hostname on any real (ICANN) TLD where the surroundings say it is one: after `://`, after an `@` that follows a local part, or with a path right after it, or the percent-encoded form of any of these (`%3A%2F%2F`, `%40`, `%2F`) (`https://portal.acme.in/login`, `ops@acme.pl`, `acme.in:8443/admin`, `api.acme.in/health`). A token standing on its own is held to a curated list of ~70 common TLDs, and its registrable name must not be a word code is written with (`self`, `system`, `user`, `config`, `options`, `socket`, …) — `.net`, `.io`, `.global` and `.online` are all real TLDs, so `using System.Net;`, `self.network` and `socket.io` are hostnames by shape alone. So a **bare** mention of a target on an unusual TLD, or one whose name is such a word, is missed, and `./tanuki verify` misses it too: put the domain in the [Scope](#scope), or map it with `./tanuki add <domain>`.
 
   Accepting a bare token on any ICANN suffix because it had three or more labels was tried and withdrawn. Attribute chains reach real TLDs constantly (`module.exports.app`, `self.model.fit`, `spec.template.metadata.labels.app`), and no reading of the surrounding line separated them from enumeration output without either mangling source code or missing the output it was added for.
-- **Ignored domains need an explicit `add` to become targets.** `github.com`, `google.com`, and your own email domain are skipped by auto-detection so Claude Code's own git remotes, connectors, and account context don't pollute the table. The trade-off is that auto-detection alone will not map one of these, so on the rare engagement that targets GitHub or Google you must `./tanuki add github.com` first; the residual check also skips ignored domains, so it will not catch the omission for you.
+- **Ignored domains need a scope entry to become targets.** Auto-detection and the leak check both skip the [built-in list](#domains-ignored-by-default) and your own email domain, so Claude Code's git remotes, connectors and account context don't pollute the table. If one of them is your target, run `./tanuki scope add gitlab.com` before you start: until then nothing hides it and nothing warns you. `./tanuki add` also maps it, but the leak check only covers it once it is in the scope.
+- **Internal names, private addresses and secrets are not hidden.** Hostnames on private suffixes that are not in the scope (`dc01.corp.local`, `vault.internal`), private and loopback addresses (`10.20.30.40`), passwords, API keys and tokens all reach the API as they are, and the leak check does not flag them. A private domain can go in the [scope](#scope) (`./tanuki scope add corp.local`), which hides every host under it. Add a [custom rule](#custom-rewrite-rules) for anything else that matters.
 - **Thinking stays in fiction.** Thinking blocks are signed by the API, so they are passed through unchanged in both directions. Thinking shown in Claude Code reads in fiction terms.
 - **Streamed text is held back briefly.** A fiction value can be streamed a few characters per event, so the proxy holds back the end of a text or tool-input block while it could still be the start of one, and sends it once the next event settles it. Display can lag by a few characters; the full value always arrives reversed.
 
@@ -332,19 +343,23 @@ Verifying 8 mappings against 12 shapes
 
 96 checks, 0 leaks
 Every mapped value was rewritten in every shape.
+This checked the mapping table only; no document was read.
 ```
 
 **Is this document safe to send?** Given files, `-`, or a `< file` redirect, it rewrites the text and reports the real-looking values that no mapping covers. This is the check to run over a draft report before it is submitted.
 
 ```console
 $ ./tanuki verify report.md
-  LEAK  report.md
+report.md:
+  LEAK  (stdin)
         partner-portal.acme-supplier.io
         93.184.216.34
 
 2 value(s) have no mapping and would be sent as-is.
 Add them with: tanuki add <domain> / tanuki add-ip <ip> / tanuki add-account <id>
 ```
+
+The `./tanuki` wrapper sends the file into the container, which cannot see your disk. Piped input needs the dash: `cat report.md | ./tanuki verify -`.
 
 It exits non-zero when it finds something, so it drops into a pre-submission hook or CI as-is.
 

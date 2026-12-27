@@ -12,7 +12,7 @@ import (
 // findNewDomains returns the unmapped domains in text, which several
 // detection tests assert on.
 func findNewDomains(text, engDir string) []string {
-	return findNewTargets(engDir, []string{text}).domains
+	return findNewTargets(engDir, loadScope(engDir), []string{text}).domains
 }
 
 // Fixture targets used across the rewriting tests.
@@ -1005,7 +1005,7 @@ func TestAddressAfterAWordEndingInVer(t *testing.T) {
 			t.Errorf("targetsIn(%q) = %v, want one address", text, ips)
 		}
 
-		if res := residualTargets(nil, text); len(res) != 1 {
+		if res := residualTargets(nil, nil, text); len(res) != 1 {
 			t.Errorf("the gate missed the address in %q: %v", text, res)
 		}
 	}
@@ -1482,6 +1482,65 @@ func TestOrgNameAfterAnEscapeIsRewritten(t *testing.T) {
 	for _, in := range []string{"q=%C3%AAamazon", "q=%6Famazon"} {
 		if got := r2f.rewrite(in); got != in {
 			t.Errorf("rewrite(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
+
+// TestSiblingDomainOfATarget: amazon.com.br is its own domain, and its
+// subdomains were half rewritten through "*.amazon.com", which the gate then
+// refused for the rest of the conversation.
+func TestSiblingDomainOfATarget(t *testing.T) {
+	for _, text := range []string{
+		"see www.amazon.com.br", "www.amazon.com.mx", "https://www.amazon.com.au/ap/signin",
+		"https://sso.amazon.com.pl/login", "ops@amazon.com.gr", "bob@amazon.com-cdn.pl",
+	} {
+		engDir := proxyEngagement(t, testBaseDomain)
+
+		body, _ := encodeJSON(map[string]any{"prompt": text})
+
+		out, err := anonymizeUpstreamBody(body)
+		if err != nil {
+			t.Errorf("%q was refused: %v", text, err)
+			continue
+		}
+
+		if strings.Contains(string(out), testOrgName) {
+			t.Errorf("%q went upstream as %s", text, out)
+		}
+
+		if back := reverseBody(string(out), newRewriter(loadMappings(engDir), directionF2R)); back != string(body) {
+			t.Errorf("%q came back as %s", text, back)
+		}
+
+		// The address and its host must read as the same place.
+		if strings.Contains(string(out), "devtarget.local.") {
+			t.Errorf("%q was read as the target's own address: %s", text, out)
+		}
+	}
+}
+
+// TestLongRunsAreReadInPart: a page repeating a target's name unbroken took ten
+// seconds to scan, because every match read the whole run again. No read may go
+// far past the longest a hostname can be.
+func TestLongRunsAreReadInPart(t *testing.T) {
+	t.Parallel()
+
+	const slack = 2 * len(testBaseDomain)
+
+	for _, sep := range []string{"-", "_", "."} {
+		run := strings.Repeat(testBaseDomain+sep, 200)
+		mid := len(testBaseDomain+sep) * 100
+
+		if n := len(hostToken(run, mid, mid+len(testBaseDomain))); n > maxHostLen+slack {
+			t.Errorf("%q: read %d bytes forward", sep, n)
+		}
+
+		if n := mid - tokenStart(run, mid); n > maxHostLen+slack {
+			t.Errorf("%q: read %d bytes back", sep, n)
+		}
+
+		if start, ok := hostStart(run, mid); ok && mid-start > maxHostLen+slack {
+			t.Errorf("%q: took a host of %d bytes", sep, mid-start)
 		}
 	}
 }

@@ -24,13 +24,62 @@ fi
 # OOM killer, a host crash) can still be cleared with "./tanuki reset". Without
 # this the only way out is to start the proxy just to stop it again, which the
 # ECONNREFUSED that Claude Code reports does not hint at.
-if [ "$($COMPOSE ps -q tanuki 2>/dev/null)" != "" ]; then
-	exec $COMPOSE exec -T tanuki /tanuki "$@"
-fi
+RUNNING=$($COMPOSE ps -q tanuki 2>/dev/null) || RUNNING=""
 
-if [ -f .claude/settings.json ] && grep -q ANTHROPIC_BASE_URL .claude/settings.json 2>/dev/null; then
+if [ "$RUNNING" = "" ] && [ -f .claude/settings.json ] &&
+	grep -q ANTHROPIC_BASE_URL .claude/settings.json 2>/dev/null; then
 	echo "tanuki: the proxy is not running, but .claude/settings.json still points" >&2
 	echo "tanuki: Claude Code at it. Clear it with: ./tanuki reset" >&2
 fi
 
-exec $COMPOSE run --rm -T tanuki "$@"
+run() {
+	if [ "$RUNNING" != "" ]; then
+		$COMPOSE exec -T tanuki /tanuki "$@"
+	else
+		$COMPOSE run --rm -T tanuki "$@"
+	fi
+}
+
+# The container sees none of the host's files except .claude/, so a file named
+# on the command line is sent in on stdin.
+case "${1:-}" in
+verify)
+	if [ "$#" -eq 1 ]; then
+		# Inside the container every stdin is a pipe, so the binary cannot tell
+		# "verify < report.md" from a bare "verify" and would check the mapping
+		# table, then exit 0 without having read the report.
+		if [ -f /dev/stdin ]; then
+			set -- verify -
+		elif [ -p /dev/stdin ] || [ -S /dev/stdin ]; then
+			echo "tanuki: input is piped in; use \"./tanuki verify -\" to check it," >&2
+			echo "tanuki: or \"./tanuki verify </dev/null\" to check the mappings" >&2
+			exit 2
+		fi
+
+		run "$@"
+		exit
+	fi
+
+	shift
+	status=0
+
+	for file in "$@"; do
+		if [ -f "$file" ]; then
+			printf '%s:\n' "$file"
+			run verify - <"$file" || status=$?
+		else
+			run verify "$file" || status=$?
+		fi
+	done
+
+	exit "$status"
+	;;
+import)
+	if [ "$#" -ge 2 ] && [ -f "$2" ]; then
+		run import - <"$2"
+		exit
+	fi
+	;;
+esac
+
+run "$@"
