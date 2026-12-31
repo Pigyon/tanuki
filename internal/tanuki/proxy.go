@@ -697,9 +697,12 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 	// a non-JSON body has no such structure and gets no per-request ignores.
 	var extraIgnored []string
 
+	var held map[string]json.RawMessage
+
 	if isJSON {
-		texts = jsonStrings(doc)
 		extraIgnored = operatorIgnoredDomains(doc)
+		held = holdCachedPrefix(body, doc)
+		texts = jsonStrings(doc)
 	}
 
 	if err := mapBodyTargets(engDir, texts, extraIgnored); err != nil {
@@ -743,7 +746,50 @@ func anonymizeUpstreamBody(body []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	restoreCachedPrefix(doc, held)
+
 	return encodeJSON(doc)
+}
+
+// holdCachedPrefix takes system and tools out of doc when
+// TANUKI_PRESERVE_SYSTEM_CACHE is set and returns them as the client encoded
+// them. A round trip through a map reorders their keys, which is enough to miss
+// the provider's prompt cache on every request and run into its rate limit.
+//
+// What it returns is neither rewritten nor seen by the residual gate.
+func holdCachedPrefix(body []byte, doc any) map[string]json.RawMessage {
+	m, ok := doc.(map[string]any)
+	if !ok || os.Getenv("TANUKI_PRESERVE_SYSTEM_CACHE") == "" {
+		return nil
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil
+	}
+
+	held := make(map[string]json.RawMessage)
+
+	for _, key := range []string{"system", "tools"} {
+		if v, ok := raw[key]; ok {
+			held[key] = v
+			delete(m, key)
+		}
+	}
+
+	return held
+}
+
+// restoreCachedPrefix puts back what holdCachedPrefix took out.
+func restoreCachedPrefix(doc any, held map[string]json.RawMessage) {
+	m, ok := doc.(map[string]any)
+	if !ok {
+		return
+	}
+
+	for key, v := range held {
+		m[key] = v
+	}
 }
 
 // mapBodyTargets maps anything in the body that has no fiction yet. Every byte
